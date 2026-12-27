@@ -1,0 +1,168 @@
+// Server Dusty Mile – bản 4. Chạy: npm install && npm start
+const http = require('http'), { WebSocketServer } = require('ws');
+const web = http.createServer((q, r) => {
+  if (q.url === '/health' || q.url === '/') {
+    r.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    return r.end(JSON.stringify({ ok: true, service: 'SOASHH multiplayer', websocket: true }));
+  }
+  r.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+  r.end(JSON.stringify({ error: 'Not found' }));
+});
+const wss = new WebSocketServer({ server: web, maxPayload: 65536 });
+let pid = 0;
+const COLORS = ['#4f9bd9', '#e0554a', '#55b96a', '#e6b32e', '#a875d6', '#36c2bd', '#ef83b5', '#f08a3c'];
+const teams = new Map(); // ID -> {id,name,max,started,members:[ws]}; người đầu tiên là Leader
+const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const err = (ws, text) => send(ws, { t: 'error', text });
+const clean = (s, n) => String(s || '').trim().slice(0, n);
+
+function sync(team) {
+  const players = team.members.map(m => m.nick);
+  team.members.forEach((m, i) => send(m, { t: 'team', v: 4, colors: team.members.map(p => p.color), id: team.id, name: team.name,
+    max: team.max, started: team.started, players, pids: team.members.map(p => p.pid), you: i }));
+}
+// Máy tính toán thế giới: chọn theo ai đang chạy game và còn sống, KHÔNG theo chủ phòng
+function pickAuth(t) {
+  const now = Date.now(), fresh = p => p.pos && now - p.seen < 1000, live = p => fresh(p) && p.pos.hp > 0;
+  const cur = t.members.find(p => p.pid === t.auth);
+  if (cur && (live(cur) || (fresh(cur) && !t.members.some(live)))) return;
+  const pool = [...t.members.slice(1), ...t.members.slice(0, 1)]; // ưu tiên người không phải chủ phòng
+  const next = pool.find(live) || pool.find(fresh);
+  if (!next || next.pid === t.auth) return;
+  t.auth = next.pid;
+  t.members.forEach(p => send(p, { t: 'auth', pid: t.auth }));
+}
+setInterval(() => teams.forEach(t => t.started && pickAuth(t)), 250);
+function board(t) { // bảng kết quả + phiếu chơi lại
+  const rows = t.members.map(p => ({ pid: p.pid, name: p.nick, vote: !!p.vote, s: p.res || {} }));
+  if (!t.members.every(p => p.vote)) { clearTimeout(t.timer); t.timer = null; }
+  else if (!t.timer) t.timer = setTimeout(() => restart(t), 3000);
+  t.members.forEach(p => send(p, { t: 'board', rows, go: !!t.timer }));
+}
+function restart(t) {
+  t.timer = null;
+  if (teams.get(t.id) !== t || !t.members.length || !t.members.every(p => p.vote)) return;
+  t.lead = t.members[0].key; t.hold = Date.now() + 20000; t.world = null; t.auth = null; t.drops.clear();
+  t.members.forEach(p => { p.vote = false; p.res = null; send(p, { t: 'again' }); });
+  setTimeout(() => { if (!t.members.length && teams.get(t.id) === t) teams.delete(t.id); }, 20500);
+}
+function leave(ws, lost) {
+  const team = ws.team; if (!team) return;
+  ws.team = null;
+  team.members = team.members.filter(m => m !== ws);
+  ws.vote = false; ws.res = null;
+  if (team.members.length) { sync(team); if (team.started) { pickAuth(team); board(team); } }
+  else {
+    clearTimeout(team.timer); team.timer = null;
+    if (lost && team.started) { // mất mạng: giữ phòng trống 30 giây để vào lại
+      team.hold = Date.now() + 30000;
+      setTimeout(() => { if (!team.members.length && teams.get(team.id) === team) teams.delete(team.id); }, 30500);
+    } else if (!(team.hold > Date.now())) teams.delete(team.id);
+  }
+}
+wss.on('connection', ws => {
+  ws.alive = true; ws.pid = ++pid;
+  ws.on('pong', () => ws.alive = true);
+  ws.on('error', () => {});
+  ws.on('close', code => leave(ws, code !== 1000 && code !== 1001));
+  ws.on('message', data => {
+    let m; try { m = JSON.parse(data); } catch { return; }
+    if (!m || typeof m.t !== 'string') return;
+    const sec = Date.now() / 1000 | 0; // chống spam: tối đa 200 tin mỗi giây
+    if (ws.sec !== sec) { ws.sec = sec; ws.n = 0; }
+    if (++ws.n > 200) return;
+    if (m.t === 'chat') console.log('[chat] nhận từ', ws.nick, '| team:', ws.team ? ws.team.id : 'KHÔNG CÓ');
+    const team = ws.team, leader = team && team.members[0] === ws;
+    if (m.t === 'create' || m.t === 'join') {
+      if (team) return err(ws, 'Hãy rời Team hiện tại trước.');
+      ws.nick = clean(m.nick, 16) || 'Người chơi';
+      const id = String(m.id || '').toUpperCase();
+      if (!/^[A-Z0-9]{1,5}$/.test(id)) return err(ws, 'Team ID gồm 1–5 chữ cái hoặc chữ số.');
+      let t = teams.get(id);
+      if (m.t === 'create') {
+        const name = clean(m.name, 24), max = Number(m.max);
+        if (t) return err(ws, 'ID này đã có Team khác dùng.');
+        if (!name || !Number.isInteger(max) || max < 1 || max > 8) return err(ws, 'Thiếu tên Team hoặc số người (1–8).');
+        teams.set(id, t = { id, name, max, started: false, members: [], colors: new Map(), drops: new Map(), dropId: 0 });
+      } else if (!t) return err(ws, 'Không tìm thấy Team ID này.');
+      ws.key = clean(m.key, 40) || String(ws.pid);
+      if (m.t === 'create') t.lead = ws.key; // giữ định danh Leader khi reconnect
+      if (t && m.rejoin) // bỏ kết nối cũ đã treo của chính người này
+        t.members = t.members.filter(p => p.key !== ws.key || ((p.team = null), p.terminate(), false));
+      if (m.t === 'join' && t.members.length >= t.max) return err(ws, 'Team Full – Team đã đủ người.');
+      const used = c => t.members.some(p => p.color === COLORS[c]);
+      let c = t.colors.get(ws.key);
+      if (c === undefined || used(c)) {
+        const kept = [...t.colors.values()];
+        const all = COLORS.map((_, i) => i);
+        c = all.find(i => !used(i) && !kept.includes(i)) ?? all.find(i => !used(i));
+        t.colors.set(ws.key, c);
+      }
+      ws.color = COLORS[c];
+      if (ws.key === t.lead) t.members.unshift(ws); else t.members.push(ws); ws.team = t; sync(t);
+      send(ws, { t: 'drops', all: true, list: [...t.drops.values()] });
+      if (t.auth) send(ws, { t: 'auth', pid: t.auth });
+      if (t.world) send(ws, { ...t.world, dmg: {} });
+      return;
+    }
+    if (!team) return;
+    const others = team.members.filter(p => p !== ws);
+    if (m.t === 'chat') {
+      const text = clean(m.text, 200), now = Date.now();
+      if (!text || now - (ws.said || 0) < 300) return;
+      ws.said = now;
+      console.log('[chat] phát cho', team.members.length, 'người');
+      return team.members.forEach(p => send(p, { t: 'chat', name: ws.nick, text }));
+    }
+    if (team.started) {
+      if ((m.t === 'result' || m.t === 'vote') && ws.pos && ws.pos.hp <= 0) {
+        if (m.t === 'result') { const s = m.s || {}; ws.res = {}; for (const k of ['kill', 'dmg', 'item', 'time', 'dist']) ws.res[k] = Number(s[k]) || 0; }
+        else if (team.members.every(p => p.pos && p.pos.hp <= 0)) ws.vote = !!m.v;
+        return board(team);
+      }
+      if (m.t === 's') {
+        if (![m.x, m.y, m.a, m.hp].every(Number.isFinite) || data.length > 8000) return;
+        ws.seen = Date.now(); ws.pos = { x: m.x, y: m.y, foot: m.mode === 'foot', hp: m.hp };
+      }
+      if (m.t === 'fuel' && !(m.v > 0 && m.v <= 1)) return;
+      if ((m.t === 'take' || m.t === 'hit' || m.t === 'open') && ws.pos && ws.pos.hp <= 0) return send(ws, { t: 'nope', id: m.id });
+      if (m.t === 'hit' && !(m.d > 0 && m.d <= 1000)) return;
+      if (m.t === 's' || m.t === 'fuel') return others.forEach(p => send(p, { ...m, from: ws.pid, name: ws.nick, color: ws.color }));
+      if (m.t === 'drop') {
+        const { x, y, it } = m;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !it || typeof it.t !== 'string' || it.t.length > 20) return;
+        if (team.drops.size >= 300) { const old = team.drops.keys().next().value; team.drops.delete(old); team.members.forEach(p => send(p, { t: 'gone', id: old })); }
+        const d = { id: ++team.dropId, x, y, it };
+        team.drops.set(d.id, d);
+        return team.members.forEach(p => send(p, { t: 'drops', list: [d] }));
+      }
+      if (m.t === 'take') { // server xử lý lần lượt nên chỉ một người lấy được
+        const d = team.drops.get(m.id);
+        if (!d) return;
+        const p = ws.pos;
+        if (p && p.foot && Math.hypot(p.x - d.x, p.y - d.y) > 200) return send(ws, { t: 'nope', id: d.id });
+        team.drops.delete(d.id);
+        send(ws, { t: 'took', it: d.it });
+        return team.members.forEach(p => send(p, { t: 'gone', id: d.id }));
+      }
+      if (m.t === 'w' || m.t === 'loot') { // chỉ Leader được quyết định thế giới
+        if (ws.pid !== team.auth) return;
+        if (m.t === 'w') team.world = m;
+        return others.forEach(p => send(p, m));
+      }
+      if (m.t === 'hit' || m.t === 'open') { const a = team.members.find(p => p.pid === team.auth); return a && send(a, m); }
+    }
+    if (m.t === 'leave') { leave(ws); return send(ws, { t: 'left' }); }
+    if (m.t === 'start' || m.t === 'delete') {
+      if (!leader) return err(ws, 'Chỉ Team Leader làm được việc này.');
+      if (m.t === 'start') { team.started = true; return sync(team); }
+      teams.delete(team.id);
+      for (const p of team.members) { p.team = null; send(p, { t: 'left', text: 'Team đã bị xóa.' }); }
+    }
+  });
+});
+setInterval(() => wss.clients.forEach(ws => {
+  if (!ws.alive) return ws.terminate();
+  ws.alive = false; ws.ping();
+}), 5000);
+web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening'));
