@@ -1,3 +1,4 @@
+
 // Server Dusty Mile – bản 4. Chạy: npm install && npm start
 const http = require('http'), { WebSocketServer } = require('ws');
 const web = http.createServer((q, r) => {
@@ -14,6 +15,8 @@ const COLORS = ['#4f9bd9', '#e0554a', '#55b96a', '#e6b32e', '#a875d6', '#36c2bd'
 const teams = new Map(); // ID -> {id,name,max,started,members:[ws]}; người đầu tiên là Leader
 const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
 const err = (ws, text) => send(ws, { t: 'error', text });
+let busy = 0, tick = Date.now(); // độ trễ xử lý của server (ms)
+setInterval(() => { const n = Date.now(); busy = Math.max(n - tick - 500, busy * 0.8); tick = n; }, 500);
 const clean = (s, n) => String(s || '').trim().slice(0, n);
 
 function sync(team) {
@@ -72,6 +75,7 @@ wss.on('connection', ws => {
     if (ws.sec !== sec) { ws.sec = sec; ws.n = 0; }
     if (++ws.n > 200) return;
     if (m.t === 'chat') console.log('[chat] nhận từ', ws.nick, '| team:', ws.team ? ws.team.id : 'KHÔNG CÓ');
+    if (m.t === 'ping') return send(ws, { t: 'pong', c: m.c, busy: Math.max(0, Math.round(busy)) });
     const team = ws.team, leader = team && team.members[0] === ws;
     if (m.t === 'create' || m.t === 'join') {
       if (team) return err(ws, 'Hãy rời Team hiện tại trước.');
@@ -127,7 +131,7 @@ wss.on('connection', ws => {
       if (m.t === 'fuel' && !(m.v > 0 && m.v <= 1)) return;
       if ((m.t === 'take' || m.t === 'hit' || m.t === 'open') && ws.pos && ws.pos.hp <= 0) return send(ws, { t: 'nope', id: m.id });
       if (m.t === 'hit' && !(m.d > 0 && m.d <= 1000)) return;
-      if (m.t === 's' || m.t === 'fuel') return others.forEach(p => send(p, { ...m, from: ws.pid, name: ws.nick, color: ws.color }));
+      if (m.t === 's' || m.t === 'fuel') return others.forEach(p => (m.t !== 's' || p.bufferedAmount < 65536) && send(p, { ...m, from: ws.pid, name: ws.nick, color: ws.color }));
       if (m.t === 'drop') {
         const { x, y, it } = m;
         if (!Number.isFinite(x) || !Number.isFinite(y) || !it || typeof it.t !== 'string' || it.t.length > 20) return;
@@ -147,8 +151,9 @@ wss.on('connection', ws => {
       }
       if (m.t === 'w' || m.t === 'loot') { // chỉ Leader được quyết định thế giới
         if (ws.pid !== team.auth) return;
-        if (m.t === 'w') team.world = m;
-        return others.forEach(p => send(p, m));
+        if (m.t === 'w' && m.full !== false) team.world = m; // người vào sau nhận bản đầy đủ
+        // máy nhận bị nghẽn: bỏ khung thế giới cũ, trừ khung có sát thương dành cho họ
+        return others.forEach(p => (m.t !== 'w' || p.bufferedAmount < 131072 || (m.dmg && m.dmg[p.pid])) && send(p, m));
       }
       if (m.t === 'hit' || m.t === 'open') { const a = team.members.find(p => p.pid === team.auth); return a && send(a, m); }
     }
