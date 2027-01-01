@@ -193,12 +193,18 @@ wss.on('connection', ws => {
         team.opened.push(m.id); dirty = true;
         return team.members.forEach(p => { const r = team.roster.get(p.key); r.lixi = (r.lixi || 0) + 1; send(p, { t: 'gift' }); });
       }
-      if (m.t === 'lixi') { // server đếm lì xì đang có và tự quay thưởng
-        if (!tetOn() || !me || !(me.lixi > 0) || Date.now() - (ws.gacha || 0) < 2500) return send(ws, { t: 'prize', it: null });
-        ws.gacha = Date.now(); me.lixi--; dirty = true;
-        const it = crypto.randomInt(2) ? { t: 'lixi', n: 1 } : { ...ALL[crypto.randomInt(ALL.length)], n: 1 };
-        if (it.t === 'lixi') me.lixi++;
-        return send(ws, { t: 'prize', it });
+      if (m.t === 'lixi') { // server quyết định thưởng; gửi lại cùng mã thì nhận lại đúng kết quả cũ
+        const id = String(m.id || '').slice(0, 32);
+        if (!me || !id) return;
+        me.prizes = me.prizes || {};
+        if (!me.prizes[id]) {
+          if (!tetOn() || Date.now() - (ws.gacha || 0) < 2500) return send(ws, { t: 'prize', id, it: null });
+          ws.gacha = Date.now();
+          me.prizes[id] = { ...ALL[crypto.randomInt(ALL.length)], n: 1 }; // 100% là vật phẩm, không còn ra lì xì
+          for (const k of Object.keys(me.prizes).slice(0, -20)) delete me.prizes[k];
+          dirty = true;
+        }
+        return send(ws, { t: 'prize', id, it: me.prizes[id] });
       }
       if (m.t === 'boom') return others.forEach(p => send(p, { t: 'boom', x: +m.x || 0, y: +m.y || 0, k: String(m.k).slice(0, 5) }));
       if (m.t === 'drop') {
