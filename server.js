@@ -3,8 +3,8 @@ const fs = require('fs'), crypto = require('crypto');
 const http = require('http'), { WebSocketServer } = require('ws');
 const web = http.createServer((q, r) => {
   if (q.url === '/health' || q.url === '/') {
-    r.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    return r.end(JSON.stringify({ ok: true, service: 'SOASHH multiplayer', websocket: true }));
+    r.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
+    return r.end(JSON.stringify({ ok: true, tet: tetOn(), storage: RURL ? (ready ? 'redis' : 'redis-loi') : 'file-tam', teams: teams.size, service: 'SOASHH multiplayer', websocket: true }));
   }
   r.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
   r.end(JSON.stringify({ error: 'Not found' }));
@@ -19,29 +19,42 @@ let busy = 0, tick = Date.now(); // độ trễ xử lý của server (ms)
 setInterval(() => { const n = Date.now(); busy = Math.max(n - tick - 500, busy * 0.8); tick = n; }, 500);
 const clean = (s, n) => String(s || '').trim().slice(0, n);
 
+// Sự kiện Tết 2027: tính theo giờ server (giờ Việt Nam)
+const TET_START = Date.parse(process.env.TET_START || '2027-01-01T00:00:00+07:00'), TET_END = Date.parse(process.env.TET_END || '2027-03-01T00:00:00+07:00');
+const tetOn = () => Date.now() >= TET_START && Date.now() < TET_END;
+const TET_ITEMS = ['banhchung', 'fwgun', 'lixi', 'fwN', 'fwW'];
+const ALL = [{t:'coin'},{t:'water',sips:3},{t:'rice'},{t:'drum',bites:3},{t:'torch',on:false},{t:'axe'},{t:'knife'},{t:'bat'},{t:'bow'},{t:'arrow'},{t:'star'},{t:'fuel',l:15},{t:'spear'},{t:'xbow'},{t:'pistol',mag:0,type:'ammoA'},{t:'ak',mag:0,type:'ammoC'},{t:'ammoA'},{t:'ammoB'},{t:'ammoC'},{t:'ammoD'},{t:'band'},{t:'shield',hp:6},{t:'kit',uses:2},{t:'repair'},{t:'pSpd'},{t:'pDmg'},{t:'pHeal'},{t:'pNight'},{t:'sword'},{t:'shovel'},{t:'banhchung',bites:6},{t:'fwgun'},{t:'fwN'},{t:'fwW'}];
 const EMPTY_MS = +process.env.EMPTY_MS || 30000;
 const { UPSTASH_REDIS_REST_URL: RURL, UPSTASH_REDIS_REST_TOKEN: RTOK, DATA_FILE = 'teams.json' } = process.env;
 const hash = k => crypto.createHash('sha256').update(k).digest('hex'); // không lưu khóa gốc
-let dirty = false;
-const redis = async cmd => (await (await fetch(RURL, { method: 'POST', headers: { authorization: 'Bearer ' + RTOK }, body: JSON.stringify(cmd) })).json()).result;
+let dirty = false, ready = false; // chưa đọc được dữ liệu cũ thì không ghi đè
+const RESTORE_MS = +process.env.RESTORE_MS || 600000;
+const redis = async cmd => {
+  const j = await (await fetch(RURL, { method: 'POST', headers: { authorization: 'Bearer ' + RTOK }, body: JSON.stringify(cmd) })).json();
+  if (j.error) throw Error(j.error);
+  return j.result;
+};
 const dump = () => JSON.stringify([...teams.values()].map(t => ({ id: t.id, name: t.name, max: t.max, started: t.started, lead: t.lead,
   roster: [...t.roster], drops: [...t.drops], dropId: t.dropId, save: t.save })));
 async function flush() {
-  if (!dirty) return; dirty = false;
+  if (!dirty || !ready) return; dirty = false;
   try { if (RURL) await redis(['SET', 'soashh', dump()]); else fs.writeFileSync(DATA_FILE, dump()); }
   catch (e) { dirty = true; console.error('Lưu thất bại:', e.message); }
 }
 async function load() {
-  let raw; try { raw = RURL ? await redis(['GET', 'soashh']) : fs.readFileSync(DATA_FILE, 'utf8'); } catch (e) { return console.log('Chưa có dữ liệu cũ'); }
-  for (const d of JSON.parse(raw || '[]')) { const t = { ...d, members: [], roster: new Map(d.roster), drops: new Map(d.drops), colors: new Map() }; teams.set(t.id, t); arm(t); }
+  let raw = null;
+  try { raw = RURL ? await redis(['GET', 'soashh']) : fs.existsSync(DATA_FILE) ? fs.readFileSync(DATA_FILE, 'utf8') : null; }
+  catch (e) { console.error('Không đọc được dữ liệu, thử lại:', e.message); return setTimeout(load, 5000); }
+  for (const d of JSON.parse(raw || '[]')) { if (teams.has(d.id)) continue; const t = { ...d, members: [], roster: new Map(d.roster), drops: new Map(d.drops), colors: new Map() }; teams.set(t.id, t); arm(t, RESTORE_MS); }
+  ready = true;
 }
 function drop(t, text) { // xóa hẳn Team
   clearTimeout(t.kill); clearTimeout(t.timer); clearTimeout(t.poll?.timer); teams.delete(t.id); dirty = true;
   for (const p of t.members) { p.team = null; send(p, { t: 'left', text }); }
 }
-function arm(t) { // một bộ đếm duy nhất cho mỗi Team trống
+function arm(t, ms = EMPTY_MS) { // một bộ đếm duy nhất cho mỗi Team trống
   clearTimeout(t.kill);
-  t.kill = setTimeout(() => { if (!t.members.length && teams.get(t.id) === t) drop(t); }, EMPTY_MS);
+  t.kill = setTimeout(() => { if (!t.members.length && teams.get(t.id) === t) drop(t); }, ms);
 }
 function tally(t) { // biểu quyết xóa Team: server đếm
   const v = t.poll; if (!v || v.passed) return;
@@ -49,7 +62,7 @@ function tally(t) { // biểu quyết xóa Team: server đếm
   const all = m => t.members.forEach(p => send(p, m));
   if (yes >= need) { v.passed = true; clearTimeout(v.timer); all({ t: 'poll', state: 'passed', yes, need }); v.timer = setTimeout(() => drop(t, 'Team đã bị xóa theo biểu quyết.'), 3000); }
   else if (yes + n - v.votes.size < need) { clearTimeout(v.timer); t.poll = null; all({ t: 'poll', state: 'failed', yes, need }); }
-  else t.members.forEach(p => v.voters.has(p.key) && send(p, { t: 'poll', state: 'open', yes, need, total: n, voted: v.votes.has(p.key) }));
+  else t.members.forEach(p => v.voters.has(p.key) && send(p, { t: 'poll', state: 'open', yes, need, total: n, ms: v.end - Date.now(), voted: v.votes.has(p.key) }));
 }
 function sync(team) {
   const online = new Set(team.members.map(p => p.key));
@@ -111,8 +124,13 @@ wss.on('connection', ws => {
       const id = String(m.id || '').toUpperCase();
       if (!/^[A-Z0-9]{1,5}$/.test(id)) return err(ws, 'Team ID gồm 1–5 chữ cái hoặc chữ số.');
       let t = teams.get(id);
-      const secret = clean(m.key, 64);
-      if (secret.length < 8) return err(ws, 'Thiếu khóa thành viên. Hãy tải lại trang.');
+      const list = (Array.isArray(m.keys) ? m.keys : []).slice(0, 12).concat(m.newKey).map(k => clean(k, 64)).filter(k => k.length >= 16);
+      const mine = clean(m.mine, 64), fresh = clean(m.newKey, 64);
+      if (fresh.length < 16) return err(ws, 'Bản game đã cũ. Hãy dùng file HTML mới.');
+      const busyKey = k => !!t && t.members.some(p => p.key === hash(k));
+      let secret = m.t === 'create' ? list[0] : mine && t.roster.has(hash(mine)) ? mine : list.find(k => t.roster.has(hash(k)) && !busyKey(k));
+      if (!secret && !t.started) secret = list.find(k => !busyKey(k));
+      if (!secret) return send(ws, { t: 'error', code: 'needkey', text: 'Team đã bắt đầu, không nhận người mới.' });
       const key = hash(secret);
       if (m.t === 'create') {
         const name = clean(m.name, 24), max = Number(m.max);
@@ -137,8 +155,8 @@ wss.on('connection', ws => {
         t.colors.set(ws.key, c);
       }
       ws.color = COLORS[c];
-      if (ws.key === t.lead) t.members.unshift(ws); else t.members.push(ws); ws.team = t; ws.pos = null; sync(t);
-      send(ws, { t: 'restore', me: t.roster.get(key).save || null, world: t.save || null });
+      if (ws.key === t.lead) t.members.unshift(ws); else t.members.push(ws); ws.team = t; ws.pos = null; send(ws, { t: 'mykey', id, key: secret }); sync(t);
+      send(ws, { t: 'event', tet: tetOn() }); send(ws, { t: 'restore', me: t.roster.get(key).save || null, world: t.save || null });
       send(ws, { t: 'drops', all: true, list: [...t.drops.values()] });
       if (t.auth) send(ws, { t: 'auth', pid: t.auth });
       tally(t);
@@ -167,7 +185,25 @@ wss.on('connection', ws => {
       if ((m.t === 'take' || m.t === 'hit' || m.t === 'open') && ws.pos && ws.pos.hp <= 0) return send(ws, { t: 'nope', id: m.id });
       if (m.t === 'hit' && !(m.d > 0 && m.d <= 1000)) return;
       if (m.t === 's' || m.t === 'fuel') return others.forEach(p => (m.t !== 's' || p.bufferedAmount < 65536) && send(p, { ...m, from: ws.pid, name: ws.nick, color: ws.color }));
+      const me = team.roster.get(ws.key);
+      if (m.t === 'tet') { // mỗi rương Tết chỉ phát lì xì toàn server đúng 1 lần
+        if (!tetOn() || ws.pid !== team.auth || !Number.isInteger(m.id)) return;
+        team.opened = team.opened || [];
+        if (team.opened.includes(m.id)) return;
+        team.opened.push(m.id); dirty = true;
+        return team.members.forEach(p => { const r = team.roster.get(p.key); r.lixi = (r.lixi || 0) + 1; send(p, { t: 'gift' }); });
+      }
+      if (m.t === 'lixi') { // server đếm lì xì đang có và tự quay thưởng
+        if (!tetOn() || !me || !(me.lixi > 0) || Date.now() - (ws.gacha || 0) < 2500) return send(ws, { t: 'prize', it: null });
+        ws.gacha = Date.now(); me.lixi--; dirty = true;
+        const it = crypto.randomInt(2) ? { t: 'lixi', n: 1 } : { ...ALL[crypto.randomInt(ALL.length)], n: 1 };
+        if (it.t === 'lixi') me.lixi++;
+        return send(ws, { t: 'prize', it });
+      }
+      if (m.t === 'boom') return others.forEach(p => send(p, { t: 'boom', x: +m.x || 0, y: +m.y || 0, k: String(m.k).slice(0, 5) }));
       if (m.t === 'drop') {
+        if (m.it && TET_ITEMS.includes(m.it.t) && !tetOn()) return;
+        if (m.it?.t === 'lixi' && m.own && me) me.lixi = Math.max(0, (me.lixi || 0) - (m.it.n || 1));
         const { x, y, it } = m;
         if (!Number.isFinite(x) || !Number.isFinite(y) || !it || typeof it.t !== 'string' || it.t.length > 20) return;
         if (team.drops.size >= 300) { const old = team.drops.keys().next().value; team.drops.delete(old); team.members.forEach(p => send(p, { t: 'gone', id: old })); }
@@ -181,6 +217,7 @@ wss.on('connection', ws => {
         const p = ws.pos;
         if (p && p.foot && Math.hypot(p.x - d.x, p.y - d.y) > 200) return send(ws, { t: 'nope', id: d.id });
         team.drops.delete(d.id);
+        if (d.it.t === 'lixi' && me) me.lixi = (me.lixi || 0) + Math.min(99, d.it.n || 1);
         send(ws, { t: 'took', it: d.it });
         return team.members.forEach(p => send(p, { t: 'gone', id: d.id }));
       }
@@ -204,6 +241,7 @@ wss.on('connection', ws => {
         r.left = true;
         if (team.lead === ws.key) team.lead = [...team.roster].find(([, x]) => !x.left)?.[0] || team.lead;
       }
+      if (!m.home && team.poll?.voters.has(ws.key) && !team.poll.votes.has(ws.key)) team.poll.votes.set(ws.key, false);
       dirty = true; leave(ws); return send(ws, { t: 'left' });
     }
     if (m.t === 'start') {
@@ -214,7 +252,7 @@ wss.on('connection', ws => {
       if (ws.key !== team.lead) return err(ws, 'Chỉ Team Leader được mở biểu quyết.');
       if (team.poll) return err(ws, 'Đang có một cuộc biểu quyết.');
       const voters = new Set([...team.roster].filter(([, r]) => !r.left).map(([k]) => k));
-      team.poll = { voters, votes: new Map(), timer: setTimeout(() => { team.poll = null; team.members.forEach(p => send(p, { t: 'poll', state: 'failed' })); }, 30000) };
+      team.poll = { voters, votes: new Map(), end: Date.now() + 30000, timer: setTimeout(() => { team.poll = null; team.members.forEach(p => send(p, { t: 'poll', state: 'failed' })); }, 30000) };
       return tally(team);
     }
     if (m.t === 'ballot') {
@@ -227,6 +265,15 @@ setInterval(() => wss.clients.forEach(ws => {
   if (!ws.alive) return ws.terminate();
   ws.alive = false; ws.ping();
 }), 5000);
+let wasTet = tetOn();
+setInterval(() => {
+  const on = tetOn();
+  teams.forEach(t => {
+    if (!on) for (const [id, d] of t.drops) if (TET_ITEMS.includes(d.it.t)) { t.drops.delete(id); dirty = true; t.members.forEach(p => send(p, { t: 'gone', id })); }
+    if (on !== wasTet) t.members.forEach(p => send(p, { t: 'event', tet: on }));
+  });
+  wasTet = on;
+}, 2000);
 setInterval(flush, 3000);
 process.on('SIGTERM', async () => { dirty = true; await flush(); process.exit(0); });
 load().then(() => web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening')));
