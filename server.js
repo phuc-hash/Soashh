@@ -299,8 +299,3 @@ setInterval(() => {
 setInterval(flush, 3000);
 process.on('SIGTERM', async () => { dirty = true; await flush(); process.exit(0); });
 load().then(() => web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening')));
-```[cite: 3]
-
-### Lưu ý khi deploy
-* Sau khi dán đè vào `server.js`, chạy `node --check server.js` rồi commit & push lên Render.
-* Trong `server.js` vẫn có `if (t) return err(ws, 'ID này đã có Team khác dùng.');` cho nhánh `create` nên tạo phòng trùng ID vẫn báo lỗi bình thường[cite: 3].
