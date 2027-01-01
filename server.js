@@ -278,4 +278,23 @@ wss.on('connection', ws => {
     }
     if (m.t === 'ballot') {
       const v = team.poll;
-      if (v && !v.passed && v.voters.has(ws.k
+      if (v && !v.passed && v.voters.has(ws.key) && !v.votes.has(ws.key)) { v.votes.set(ws.key, m.v === true); tally(team); }
+    }
+  });
+});
+setInterval(() => wss.clients.forEach(ws => {
+  if (ws.miss >= 4) return ws.terminate(); // mạng yếu: chờ khoảng 20 giây rồi mới ngắt
+  ws.miss++; ws.ping();
+}), 5000);
+let wasTet = tetOn();
+setInterval(() => {
+  const on = tetOn();
+  teams.forEach(t => {
+    if (!on) for (const [id, d] of t.drops) if (TET_ITEMS.includes(d.it.t)) { t.drops.delete(id); dirty = true; t.members.forEach(p => send(p, { t: 'gone', id })); }
+    if (on !== wasTet) t.members.forEach(p => send(p, { t: 'event', tet: on }));
+  });
+  wasTet = on;
+}, 2000);
+setInterval(flush, 3000);
+process.on('SIGTERM', async () => { dirty = true; await flush(); process.exit(0); });
+load().then(() => web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening')));
