@@ -1,4 +1,4 @@
-// Server Dusty Mile – bản 4. Chạy: npm install && npm start
+// Server Dusty Mile – bản 5. Chạy: npm install && npm start
 const fs = require('fs'), crypto = require('crypto');
 const http = require('http'), { WebSocketServer } = require('ws');
 const web = http.createServer((q, r) => {
@@ -14,6 +14,7 @@ let pid = 0;
 const COLORS = ['#4f9bd9', '#e0554a', '#55b96a', '#e6b32e', '#a875d6', '#36c2bd', '#ef83b5', '#f08a3c'];
 const teams = new Map(); // ID -> {id,name,max,started,members:[ws]}; người đầu tiên là Leader
 const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const relay = (list, m, max, keep) => { const j = JSON.stringify(m); for (const p of list) if (p.readyState === 1 && (p.bufferedAmount < max || keep?.(p))) p.send(j); }; // mã hóa 1 lần cho cả Team
 const err = (ws, text) => send(ws, { t: 'error', text });
 let busy = 0, tick = Date.now(); // độ trễ xử lý của server (ms)
 setInterval(() => { const n = Date.now(); busy = Math.max(n - tick - 500, busy * 0.8); tick = n; }, 500);
@@ -92,7 +93,7 @@ function board(t) { // bảng kết quả + phiếu chơi lại
 function restart(t) {
   t.timer = null;
   if (teams.get(t.id) !== t || !t.members.length || !t.members.every(p => p.vote)) return;
-  t.world = null; t.save = null; t.roster.forEach(r => r.save = null); dirty = true; t.auth = null; t.drops.clear();
+  t.counts = {}; t.opened = []; t.world = null; t.save = null; t.roster.forEach(r => r.save = null); dirty = true; t.auth = null; t.drops.clear();
   t.members.forEach(p => { p.vote = false; p.res = null; send(p, { t: 'again' }); });
 }
 function leave(ws) {
@@ -105,8 +106,9 @@ function leave(ws) {
   tally(team);
 }
 wss.on('connection', ws => {
-  ws.alive = true; ws.pid = ++pid;
-  ws.on('pong', () => ws.alive = true);
+  ws.miss = 0; ws.pid = ++pid;
+  ws.on('pong', () => ws.miss = 0);
+  ws.on('message', () => ws.miss = 0);
   ws.on('error', () => {});
   ws.on('close', () => leave(ws));
   ws.on('message', data => {
@@ -159,6 +161,8 @@ wss.on('connection', ws => {
       send(ws, { t: 'event', tet: tetOn() }); send(ws, { t: 'restore', me: t.roster.get(key).save || null, world: t.save || null });
       send(ws, { t: 'drops', all: true, list: [...t.drops.values()] });
       if (t.auth) send(ws, { t: 'auth', pid: t.auth });
+      const rr = t.roster.get(key);
+      for (; rr.gifts > 0; rr.gifts--) send(ws, { t: 'gift' });
       tally(t);
       return;
     }
@@ -184,14 +188,19 @@ wss.on('connection', ws => {
       if (m.t === 'fuel' && !(m.v > 0 && m.v <= 1)) return;
       if ((m.t === 'take' || m.t === 'hit' || m.t === 'open') && ws.pos && ws.pos.hp <= 0) return send(ws, { t: 'nope', id: m.id });
       if (m.t === 'hit' && !(m.d > 0 && m.d <= 1000)) return;
-      if (m.t === 's' || m.t === 'fuel') return others.forEach(p => (m.t !== 's' || p.bufferedAmount < 65536) && send(p, { ...m, from: ws.pid, name: ws.nick, color: ws.color }));
+      if (m.t === 's' || m.t === 'fuel') return relay(others, { ...m, from: ws.pid, name: ws.nick, color: ws.color }, m.t === 's' ? 65536 : Infinity);
       const me = team.roster.get(ws.key);
       if (m.t === 'tet') { // mỗi rương Tết chỉ phát lì xì toàn server đúng 1 lần
         if (!tetOn() || ws.pid !== team.auth || !Number.isInteger(m.id)) return;
         team.opened = team.opened || [];
         if (team.opened.includes(m.id)) return;
         team.opened.push(m.id); dirty = true;
-        return team.members.forEach(p => { const r = team.roster.get(p.key); r.lixi = (r.lixi || 0) + 1; send(p, { t: 'gift' }); });
+        for (const [k, r] of team.roster) { // mọi thành viên Team: online nhận ngay, offline nhận khi vào lại
+          if (r.left) continue;
+          const p = team.members.find(x => x.key === k);
+          if (p) send(p, { t: 'gift' }); else r.gifts = (r.gifts || 0) + 1;
+        }
+        return;
       }
       if (m.t === 'lixi') { // server quyết định thưởng; gửi lại cùng mã thì nhận lại đúng kết quả cũ
         const id = String(m.id || '').slice(0, 32);
@@ -205,6 +214,12 @@ wss.on('connection', ws => {
           dirty = true;
         }
         return send(ws, { t: 'prize', id, it: me.prizes[id] });
+      }
+      if (m.t === 'count') { // số món của rương thường do server quyết định: 60% 3 món, 40% 2 món
+        if (ws.pid !== team.auth || !Number.isInteger(m.id)) return;
+        team.counts = team.counts || {};
+        const n = team.counts[m.id] ??= crypto.randomInt(100) < 60 ? 3 : 2;
+        return send(ws, { t: 'count', id: m.id, n });
       }
       if (m.t === 'boom') return others.forEach(p => send(p, { t: 'boom', x: +m.x || 0, y: +m.y || 0, k: String(m.k).slice(0, 5) }));
       if (m.t === 'drop') {
@@ -231,7 +246,7 @@ wss.on('connection', ws => {
         if (ws.pid !== team.auth) return;
         if (m.t === 'w' && m.full !== false) team.world = m; // người vào sau nhận bản đầy đủ
         // máy nhận bị nghẽn: bỏ khung thế giới cũ, trừ khung có sát thương dành cho họ
-        return others.forEach(p => (m.t !== 'w' || p.bufferedAmount < 131072 || (m.dmg && m.dmg[p.pid])) && send(p, m));
+        return relay(others, m, m.t === 'w' ? 131072 : Infinity, p => m.dmg && m.dmg[p.pid]);
       }
       if (m.t === 'hit' || m.t === 'open') { const a = team.members.find(p => p.pid === team.auth); return a && send(a, m); }
     }
@@ -263,23 +278,4 @@ wss.on('connection', ws => {
     }
     if (m.t === 'ballot') {
       const v = team.poll;
-      if (v && !v.passed && v.voters.has(ws.key) && !v.votes.has(ws.key)) { v.votes.set(ws.key, m.v === true); tally(team); }
-    }
-  });
-});
-setInterval(() => wss.clients.forEach(ws => {
-  if (!ws.alive) return ws.terminate();
-  ws.alive = false; ws.ping();
-}), 5000);
-let wasTet = tetOn();
-setInterval(() => {
-  const on = tetOn();
-  teams.forEach(t => {
-    if (!on) for (const [id, d] of t.drops) if (TET_ITEMS.includes(d.it.t)) { t.drops.delete(id); dirty = true; t.members.forEach(p => send(p, { t: 'gone', id })); }
-    if (on !== wasTet) t.members.forEach(p => send(p, { t: 'event', tet: on }));
-  });
-  wasTet = on;
-}, 2000);
-setInterval(flush, 3000);
-process.on('SIGTERM', async () => { dirty = true; await flush(); process.exit(0); });
-load().then(() => web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening')));
+      if (v && !v.passed && v.voters.has(ws.k
