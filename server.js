@@ -126,6 +126,7 @@ wss.on('connection', ws => {
       const id = String(m.id || '').toUpperCase();
       if (!/^[A-Z0-9]{1,5}$/.test(id)) return err(ws, 'Team ID gồm 1–5 chữ cái hoặc chữ số.');
       let t = teams.get(id);
+      if (m.t === 'join' && !t) return err(ws, 'Không tìm thấy Team ID này.');
       const list = (Array.isArray(m.keys) ? m.keys : []).slice(0, 12).concat(m.newKey).map(k => clean(k, 64)).filter(k => k.length >= 16);
       const mine = clean(m.mine, 64), fresh = clean(m.newKey, 64);
       if (fresh.length < 16) return err(ws, 'Bản game đã cũ. Hãy dùng file HTML mới.');
@@ -139,7 +140,7 @@ wss.on('connection', ws => {
         if (t) return err(ws, 'ID này đã có Team khác dùng.');
         if (!name || !Number.isInteger(max) || max < 1 || max > 8) return err(ws, 'Thiếu tên Team hoặc số người (1–8).');
         teams.set(id, t = { id, name, max, started: false, lead: key, members: [], roster: new Map(), colors: new Map(), drops: new Map(), dropId: 0 });
-      } else if (!t) return err(ws, 'Không tìm thấy Team ID này.');
+      }
       // đã bắt đầu thì chỉ thành viên cũ (đúng khóa bí mật) được vào; cờ rejoin không có giá trị
       const old = t.roster.get(key);
       if (t.started && !old) return err(ws, 'Team đã bắt đầu, không nhận người mới.');
@@ -298,3 +299,8 @@ setInterval(() => {
 setInterval(flush, 3000);
 process.on('SIGTERM', async () => { dirty = true; await flush(); process.exit(0); });
 load().then(() => web.listen(process.env.PORT || 8080, () => console.log('SOASHH multiplayer server is listening')));
+```[cite: 3]
+
+### Lưu ý khi deploy
+* Sau khi dán đè vào `server.js`, chạy `node --check server.js` rồi commit & push lên Render.
+* Trong `server.js` vẫn có `if (t) return err(ws, 'ID này đã có Team khác dùng.');` cho nhánh `create` nên tạo phòng trùng ID vẫn báo lỗi bình thường[cite: 3].
